@@ -1,0 +1,141 @@
+diff --git a/v2rayN/ServiceLib/Enums/ECoreType.cs b/v2rayN/ServiceLib/Enums/ECoreType.cs
+index 9310a0a..e00e323 100644
+--- a/v2rayN/ServiceLib/Enums/ECoreType.cs
++++ b/v2rayN/ServiceLib/Enums/ECoreType.cs
+@@ -16,5 +16,6 @@ public enum ECoreType
+     overtls = 28,
+     shadowquic = 29,
+     mieru = 30,
++    veilway = 31,
+     v2rayN = 99
+ }
+diff --git a/v2rayN/ServiceLib/Global.cs b/v2rayN/ServiceLib/Global.cs
+index 879f34f..d1e7bb3 100644
+--- a/v2rayN/ServiceLib/Global.cs
++++ b/v2rayN/ServiceLib/Global.cs
+@@ -237,6 +237,8 @@ public class Global
+ 
+     public const string SOCKS4Protocol = "socks4://";
+ 
++    public const string VeilwayProtocolShare = "vwg://";
++
+     public static readonly Dictionary<EConfigType, string> ProtocolShares = new()
+     {
+         { EConfigType.VMess, "vmess://" },
+@@ -709,6 +711,7 @@ public class Global
+         { ECoreType.overtls, "ShadowsocksR-Live/overtls" },
+         { ECoreType.shadowquic, "spongebob888/shadowquic" },
+         { ECoreType.mieru, "enfein/mieru" },
++        { ECoreType.veilway, "veilway-project/veilway" },
+         { ECoreType.v2rayN, "2dust/v2rayN" },
+     };
+ 
+diff --git a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+index cc13ab1..7e4e985 100644
+--- a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+@@ -1882,6 +1882,48 @@ public static class ConfigDbHandler
+         return -1;
+     }
+ 
++    private static async Task<int> AddBatchServers4Veilway(string strData, string subid, bool isSub)
++    {
++        if (strData.IsNullOrEmpty())
++        {
++            return -1;
++        }
++
++        var items = VeilwayFmt.ResolveBatch(strData, subid, isSub);
++        if (items.Count == 0)
++        {
++            return -1;
++        }
++
++        var counter = 0;
++        List<ProfileItem> lstAdd = [];
++        foreach (var (profileItem, configJson) in items)
++        {
++            var newFileName = $"{Utils.GetGuid()}.json";
++            try
++            {
++                await File.WriteAllTextAsync(Utils.GetConfigPath(newFileName), configJson);
++                profileItem.Address = newFileName;
++                if (await AddServerCommon(profileItem, false) == 0)
++                {
++                    counter++;
++                    lstAdd.Add(profileItem);
++                }
++            }
++            catch (Exception ex)
++            {
++                Logging.SaveLog(_tag, ex);
++            }
++        }
++        if (lstAdd.Count > 0)
++        {
++            await SQLiteHelper.Instance.InsertAllAsync(lstAdd);
++            await SaveConfig();
++            return counter;
++        }
++        return -1;
++    }
++
+     /// <summary>
+     /// Main entry point for adding batch servers from various formats
+     /// Tries different parsing methods to import as many servers as possible
+@@ -1919,6 +1961,21 @@ public static class ConfigDbHandler
+             counter = await AddBatchServersCommon(Utils.Base64Decode(strData), subid, isSub);
+         }
+ 
++        // Import vwg:// (Veilway WireGuard-over-WebSocket) links, plain or base64, even when mixed with standard URIs
++        var veilwayCount = 0;
++        if (Utils.IsBase64String(strData))
++        {
++            veilwayCount = await AddBatchServers4Veilway(Utils.Base64Decode(strData), subid, isSub);
++        }
++        if (veilwayCount < 1)
++        {
++            veilwayCount = await AddBatchServers4Veilway(strData, subid, isSub);
++        }
++        if (veilwayCount > 0)
++        {
++            counter = counter > 0 ? counter + veilwayCount : veilwayCount;
++        }
++
+         if (counter < 1)
+         {
+             counter = await AddBatchServers4SsSIP008(strData, subid, isSub);
+diff --git a/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs b/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
+index f221046..55a6171 100644
+--- a/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
+@@ -20,6 +20,7 @@ public class FmtHandler
+                 EConfigType.WireGuard => WireguardFmt.ToUri(item),
+                 EConfigType.Anytls => AnytlsFmt.ToUri(item),
+                 EConfigType.Naive => NaiveFmt.ToUri(item),
++                EConfigType.Custom when item.CoreType == ECoreType.veilway => VeilwayFmt.ToUri(item),
+                 _ => null,
+             };
+ 
+diff --git a/v2rayN/ServiceLib/Manager/CoreInfoManager.cs b/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
+index e417028..ca257db 100644
+--- a/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
++++ b/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
+@@ -292,6 +292,17 @@ public sealed class CoreInfoManager
+                         { "MIERU_CONFIG_JSON_FILE", "{0}" },
+                     },
+                 },
++
++                new CoreInfo
++                {
++                    CoreType = ECoreType.veilway,
++                    CoreExes = ["veilway-core", "veilway"],
++                    Arguments = "-c {0}",
++                    Url = GetCoreUrl(ECoreType.veilway),
++                    Match = "veilway-core",
++                    VersionArg = "-v",
++                    AbsolutePath = false,
++                },
+         ];
+     }
+ 
