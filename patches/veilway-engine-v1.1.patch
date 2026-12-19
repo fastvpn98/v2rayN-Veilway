@@ -1,0 +1,44 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 5b0e7c6..e179351 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver="2"
+-members=["crates/veilway-wg", "crates/veilway-proto", "crates/veilway-transport", "crates/veilway-engine", "crates/veilway-linux", "crates/veilway-windows", "crates/veilway-macos","crates/veilway-core", "crates/veilway-api", "crates/veilway-xray", "crates/veilway-client", "crates/veilway-ffi", "crates/veilway"]
++members=["crates/veilway-wg", "crates/veilway-proto", "crates/veilway-transport", "crates/veilway-engine", "crates/veilway-linux", "crates/veilway-windows", "crates/veilway-macos","crates/veilway-core", "crates/veilway-api", "crates/veilway-xray", "crates/veilway-client", "crates/veilway-ffi", "crates/veilway", "crates/veilway-v2rayn-core"]
+ exclude=["apps/desktop/src-tauri", "fuzz"]
+ 
+ [workspace.package]
+diff --git a/crates/veilway-engine/src/lib.rs b/crates/veilway-engine/src/lib.rs
+index da6d9c1..7765753 100644
+--- a/crates/veilway-engine/src/lib.rs
++++ b/crates/veilway-engine/src/lib.rs
+@@ -236,6 +236,27 @@ impl Tunnel {
+ 		let core = engine::Core::new(engine::Parts {settings, profile: profile.clone(), subscription: Arc::new(subscription.clone()), link, key, store_key, kept, commands: input, from_platform: from, to_platform: to, status: status_tx, events: events.clone(), refused: refused.clone(), woke: woke.clone(), private: agree.private});
+ 		Ok(Self {commands, status, events, into, out, refused, woke, task: tokio::spawn(core.run()), device, gateways})
+ 	}
++
++	/// Creates a `Tunnel` driven by a custom async packet pump (used by `veilway-v2rayn-core` for direct multi-transport configs).
++	pub fn start_direct<F, Fut>(name: String, mtu: u16, device: Vec<IpAddr>, gateways: Vec<IpAddr>, runner: F) -> Self
++	where
++		F: FnOnce(mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>, watch::Sender<Status>) -> Fut,
++		Fut: Future<Output = ()> + Send + 'static,
++	{
++		let (commands, _input) = mpsc::unbounded_channel();
++		let ((into, from), (to, out), (events, _), refused, woke) = (
++			mpsc::channel(engine::QUEUE),
++			mpsc::channel(engine::QUEUE),
++			broadcast::channel(16),
++			Arc::new(AtomicU64::new(0)),
++			Arc::new(AtomicU64::new(0)),
++		);
++		let mut initial = Status::off(name, mtu);
++		initial.state = State::Connected {exit: None};
++		let (status_tx, status) = watch::channel(initial);
++		let task = tokio::spawn(runner(from, to, status_tx));
++		Self {commands, status, events, into, out, refused, woke, task, device, gateways}
++	}
+ 	/// The device's addresses inside the tunnel and the gateways, one per family in the same order, as the signed profile gives them. The gateway answers DNS.
+ 	pub fn addresses(&self) -> (&[IpAddr], &[IpAddr]) {(&self.device, &self.gateways)}
+ 	/// The state of the tunnel and everything an app shows of it.

@@ -1,0 +1,25 @@
+[package]
+name = "veilway-v2rayn-core"
+version = "1.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veilway-core"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+boringtun.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+veilway-engine = { path = "../veilway-engine" }
+veilway-proto = { path = "../veilway-proto" }
+veilway-transport = { path = "../veilway-transport" }
+veilway-wg = { path = "../veilway-wg" }
