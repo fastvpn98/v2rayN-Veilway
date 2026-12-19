@@ -17,9 +17,11 @@ use veilway_proto::shape::Shape;
 use veilway_proto::subscription::payload::{Http2, Padding};
 use veilway_proto::subscription::Secret;
 use veilway_transport::{flow, faketls, Env, Front, Kind as DatagramKind, Link, Session, Target, Want};
+mod sub;
+
 use veilway_wg::ws::{run_client_to, Trust};
 
-const APP_VERSION: &str = "1.1.0";
+const APP_VERSION: &str = "1.2.0";
 const WG_BUF: usize = 65_535 + 64;
 
 #[derive(Debug, Deserialize)]
@@ -114,11 +116,105 @@ fn parse_ip_or_cidr(s: &str) -> Result<IpAddr> {
         .with_context(|| format!("invalid IP address: {s}"))
 }
 
-fn now_unix() -> u64 {
+static CLOCK_OFFSET_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn local_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+pub fn now_unix() -> u64 {
+    let off = CLOCK_OFFSET_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    local_unix().saturating_add_signed(off)
+}
+
+fn parse_http_date_unix(val: &str) -> Option<u64> {
+    // Format: "Sat, 19 Dec 2026 22:26:00 GMT"
+    let parts: Vec<&str> = val.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+        "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+        "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let hms: Vec<&str> = parts[4].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01)
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + hour * 3600 + min * 60 + sec;
+    u64::try_from(secs).ok()
+}
+
+pub async fn sync_network_clock(extra_host: Option<SocketAddr>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    if let Some(a) = extra_host {
+        targets.push(SocketAddr::new(a.ip(), 80));
+    }
+    for ip in [
+        IpAddr::V4(Ipv4Addr::new(162, 159, 135, 42)),
+        IpAddr::V4(Ipv4Addr::new(104, 16, 132, 229)),
+        IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    ] {
+        let sa = SocketAddr::new(ip, 80);
+        if !targets.contains(&sa) {
+            targets.push(sa);
+        }
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for addr in targets {
+        set.spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.ok()?;
+            s.write_all(b"HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n")
+                .await
+                .ok()?;
+            let mut buf = [0u8; 1024];
+            let n = s.read(&mut buf).await.ok()?;
+            let head = std::str::from_utf8(&buf[..n]).ok()?;
+            for line in head.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("date") {
+                        return parse_http_date_unix(v.trim());
+                    }
+                }
+            }
+            None
+        });
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while let Ok(Some(res)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+        if let Ok(Some(net_ts)) = res {
+            set.abort_all();
+            let loc = local_unix();
+            let offset = (net_ts as i64) - (loc as i64);
+            if offset.abs() > 30 {
+                CLOCK_OFFSET_SECS.store(offset, std::sync::atomic::Ordering::Relaxed);
+                std::env::set_var("VEILWAY_CLOCK_OFFSET_SECS", offset.to_string());
+                info!(offset_secs = offset, net_ts, local_ts = loc, "clock skew auto-compensated from network Date header");
+            }
+            return;
+        }
+    }
+    set.abort_all();
 }
 
 fn random_index() -> u32 {
@@ -436,6 +532,11 @@ fn parse_pins(pins: &[String]) -> Result<Vec<[u8; 32]>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some("resolve-sub") {
+        return sub::run_resolve_sub(&raw_args[1..]).await;
+    }
+
     let (cfg_path, show_version) = parse_args()?;
     if show_version {
         println!("veilway-core {APP_VERSION}");
@@ -459,6 +560,7 @@ async fn main() -> Result<()> {
         .try_init();
 
     let _ = rustls::crypto::ring::default_provider().install_default();
+    sync_network_clock(None).await;
 
     let priv_key = decode_key32(&cfg.private_key, "private_key")?;
     let pub_key = decode_key32(&cfg.public_key, "public_key")?;

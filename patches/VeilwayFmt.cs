@@ -44,6 +44,113 @@ public class VeilwayFmt : BaseFmt
         };
     }
 
+    public static bool IsVeilwaySubLink(string? line)
+    {
+        var s = line?.Trim() ?? string.Empty;
+        if (s.IsNullOrEmpty())
+        {
+            return false;
+        }
+        if (s.StartsWith(Global.VeilwaySubProtocolShare, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (s.StartsWith(Global.HttpsProtocol, StringComparison.OrdinalIgnoreCase)
+            && s.Contains("#v1.", StringComparison.Ordinal))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public static async Task<List<string>> ResolveSubscriptionAsync(string subUri, CancellationToken ct = default)
+    {
+        var results = new List<string>();
+        var trimmed = subUri?.Trim() ?? string.Empty;
+        if (!IsVeilwaySubLink(trimmed))
+        {
+            return results;
+        }
+
+        try
+        {
+            var coreInfo = CoreInfoManager.Instance.GetCoreInfo(ECoreType.veilway);
+            var fileName = CoreInfoManager.Instance.GetCoreExecFile(coreInfo, out var errMsg);
+            if (fileName.IsNullOrEmpty())
+            {
+                Logging.SaveLog($"VeilwayFmt.ResolveSubscriptionAsync: {errMsg}");
+                NoticeManager.Instance.Enqueue(errMsg);
+                return results;
+            }
+
+            var vaultPath = Utils.GetBinConfigPath("veilway_vault.json");
+            var psi = new ProcessStartInfo
+            {
+                FileName = fileName,
+                WorkingDirectory = Utils.GetBinConfigPath(),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+            psi.ArgumentList.Add("resolve-sub");
+            psi.ArgumentList.Add(trimmed);
+            psi.ArgumentList.Add("--vault");
+            psi.ArgumentList.Add(vaultPath);
+
+            using var proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return results;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(linkedCts.Token);
+            var stderrTask = proc.StandardError.ReadToEndAsync(linkedCts.Token);
+
+            try
+            {
+                await proc.WaitForExitAsync(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(true); } catch { }
+                Logging.SaveLog("VeilwayFmt.ResolveSubscriptionAsync: timed out resolving Veilway subscription");
+                NoticeManager.Instance.Enqueue("Veilway subscription timed out");
+                return results;
+            }
+
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
+
+            foreach (var rawLine in stdout.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith(Global.VeilwayProtocolShare, StringComparison.OrdinalIgnoreCase))
+                {
+                    results.Add(line);
+                }
+            }
+
+            if (results.Count == 0 && stderr.IsNotEmpty())
+            {
+                var briefErr = stderr.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? stderr;
+                Logging.SaveLog($"VeilwayFmt.ResolveSubscriptionAsync failed (code {proc.ExitCode}): {stderr}");
+                NoticeManager.Instance.Enqueue($"Veilway import failed: {briefErr}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logging.SaveLog("VeilwayFmt.ResolveSubscriptionAsync", ex);
+            NoticeManager.Instance.Enqueue($"Veilway import error: {ex.Message}");
+        }
+
+        return results;
+    }
+
     public static ProfileItem? Resolve(string strData, out string msg)
     {
         msg = ResUI.ConfigurationFormatIncorrect;

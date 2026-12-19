@@ -73,4 +73,34 @@ public class VeilwayFmtTests
         await json.Contains("\"http2\": \"full\"").Should().BeTrue();
         await json.Contains("\"self_signed\": true").Should().BeTrue();
     }
+
+    [Test]
+    public async Task IsVeilwaySubLink_DetectsOfficialAndHttpsSubLinksOnly()
+    {
+        await VeilwayFmt.IsVeilwaySubLink("veilway://sub/example.trycloudflare.com/sub/main#v1.abc.def.ghi").Should().BeTrue();
+        await VeilwayFmt.IsVeilwaySubLink("https://example.com/sub/main#v1.abc.def.ghi").Should().BeTrue();
+        await VeilwayFmt.IsVeilwaySubLink("https://example.com/normal-sub").Should().BeFalse();
+        await VeilwayFmt.IsVeilwaySubLink("vwg://priv@1.2.3.4:443?pbk=pub").Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Resolve_NativeWsFromResolveSub_GeneratesValidCoreJson()
+    {
+        var uri = "vwg://VYDjsedyoSunETs4UFfxFZMln9wBZmgf85mzNJQHo2U%3D@104.16.230.132:443?transport=ws&pbk=LRQp97L5wB2iJaFhzbHvYFkwI7dTBbQrbw14v5GTugQ%3D&secret=mVlqbYYp0C2Cyt0EkQIqGOVjbamGj7oXIdEUVPiW%2Fso%3D&addr=10.66.0.5%2F32&mtu=1280&tpk=hqXBtGWxlhIp8YA9gDxRXmmc1MclPBmShD%2BD22lRC00%3D&host=testing-years-whole-materials.trycloudflare.com&sni=testing-years-whole-materials.trycloudflare.com&path=%2Fveilway-ws-tunnel&dns=10.66.0.1#Veilway-main-ws-1";
+
+        var profile = VeilwayFmt.Resolve(uri, out var msg);
+        await profile.Should().NotBeNull();
+        await msg.Should().BeEmpty();
+        await profile!.Address.Should().BeEqualTo("104.16.230.132");
+        await profile.Port.Should().BeEqualTo(443);
+        await profile.Sni.Should().BeEqualTo("testing-years-whole-materials.trycloudflare.com");
+
+        var gen = VeilwayFmt.GenerateCoreConfig(profile);
+        await gen.Success.Should().BeTrue();
+        var json = gen.Data?.ToString() ?? string.Empty;
+        await json.Contains("\"transport\": \"ws\"").Should().BeTrue();
+        await json.Contains("\"server\": \"104.16.230.132\"").Should().BeTrue();
+        await json.Contains("\"transport_public_key\": \"hqXBtGWxlhIp8YA9gDxRXmmc1MclPBmShD+D22lRC00=\"").Should().BeTrue();
+        await json.Contains("\"transport_secret\": \"mVlqbYYp0C2Cyt0EkQIqGOVjbamGj7oXIdEUVPiW/so=\"").Should().BeTrue();
+    }
 }

@@ -1,0 +1,1145 @@
+diff --git a/v2rayN/ServiceLib/Enums/EConfigType.cs b/v2rayN/ServiceLib/Enums/EConfigType.cs
+index e1f8b43..7e9b053 100644
+--- a/v2rayN/ServiceLib/Enums/EConfigType.cs
++++ b/v2rayN/ServiceLib/Enums/EConfigType.cs
+@@ -16,6 +16,7 @@ public enum EConfigType
+     Naive = 12,
+     Outbound = 13,
+     MASQUE = 14,
++    Veilway = 15,
+     PolicyGroup = 101,
+     ProxyChain = 102,
+ }
+diff --git a/v2rayN/ServiceLib/Enums/ECoreType.cs b/v2rayN/ServiceLib/Enums/ECoreType.cs
+index 9310a0a..e00e323 100644
+--- a/v2rayN/ServiceLib/Enums/ECoreType.cs
++++ b/v2rayN/ServiceLib/Enums/ECoreType.cs
+@@ -16,5 +16,6 @@ public enum ECoreType
+     overtls = 28,
+     shadowquic = 29,
+     mieru = 30,
++    veilway = 31,
+     v2rayN = 99
+ }
+diff --git a/v2rayN/ServiceLib/Global.cs b/v2rayN/ServiceLib/Global.cs
+index 879f34f..5c23a26 100644
+--- a/v2rayN/ServiceLib/Global.cs
++++ b/v2rayN/ServiceLib/Global.cs
+@@ -237,6 +237,10 @@ public class Global
+ 
+     public const string SOCKS4Protocol = "socks4://";
+ 
++    public const string VeilwayProtocolShare = "vwg://";
++
++    public const string VeilwaySubProtocolShare = "veilway://";
++
+     public static readonly Dictionary<EConfigType, string> ProtocolShares = new()
+     {
+         { EConfigType.VMess, "vmess://" },
+@@ -265,8 +269,38 @@ public class Global
+         { EConfigType.Anytls, "anytls" },
+         { EConfigType.Naive, "naive" },
+         { EConfigType.MASQUE, "masque" },
++        { EConfigType.Veilway, "veilway" },
+     };
+ 
++    public static readonly List<string> VeilwayTransports =
++    [
++        "wg-ws",
++        "ws",
++        "ws-plain",
++        "udp",
++        "udp-obfs",
++        "tls",
++        "fronted",
++        "fronted-shaped",
++        "faketls"
++    ];
++
++    public static readonly List<string> VeilwayHttp2Modes =
++    [
++        "fetch",
++        "full",
++        "off"
++    ];
++
++    public static readonly List<string> VeilwayShapes =
++    [
++        "",
++        "post-stream",
++        "get-stream",
++        "put-poll",
++        "get-poll"
++    ];
++
+     public static readonly List<string> VmessSecurities =
+     [
+         "aes-128-gcm",
+@@ -709,6 +743,7 @@ public class Global
+         { ECoreType.overtls, "ShadowsocksR-Live/overtls" },
+         { ECoreType.shadowquic, "spongebob888/shadowquic" },
+         { ECoreType.mieru, "enfein/mieru" },
++        { ECoreType.veilway, "veilway-project/veilway" },
+         { ECoreType.v2rayN, "2dust/v2rayN" },
+     };
+ 
+diff --git a/v2rayN/ServiceLib/Handler/Builder/CoreConfigContextBuilder.cs b/v2rayN/ServiceLib/Handler/Builder/CoreConfigContextBuilder.cs
+index c8912c7..d30d78a 100644
+--- a/v2rayN/ServiceLib/Handler/Builder/CoreConfigContextBuilder.cs
++++ b/v2rayN/ServiceLib/Handler/Builder/CoreConfigContextBuilder.cs
+@@ -286,7 +286,7 @@ public class CoreConfigContextBuilder
+     {
+         var result = NodeValidatorResult.Empty();
+ 
+-        if (node.Subid.IsNullOrEmpty() || node.ConfigType == EConfigType.Custom)
++        if (node.Subid.IsNullOrEmpty() || node.ConfigType is EConfigType.Custom or EConfigType.Veilway)
+         {
+             return (null, result);
+         }
+@@ -545,7 +545,22 @@ public class CoreConfigContextBuilder
+     {
+         ProfileItem? itemSocks = null;
+         var enableLegacyProtect = config.TunModeItem.EnableLegacyProtect;
+-        if (node.ConfigType != EConfigType.Custom
++        if (node.ConfigType == EConfigType.Veilway)
++        {
++            var prePort = node.PreSocksPort is > 0 and <= 65535
++                ? node.PreSocksPort.Value
++                : VeilwayFmt.DefaultPreSocksPort;
++            var customPreCoreType = AppManager.Instance.GetCoreType(null, EConfigType.Custom);
++            var preCoreType = (enableLegacyProtect && config.TunModeItem.EnableTun) ? ECoreType.sing_box : customPreCoreType;
++            itemSocks = new ProfileItem()
++            {
++                CoreType = preCoreType,
++                ConfigType = EConfigType.SOCKS,
++                Address = Global.Loopback,
++                Port = prePort,
++            };
++        }
++        else if (node.ConfigType != EConfigType.Custom
+             && coreType != ECoreType.sing_box
+             && config.TunModeItem.EnableTun
+             && enableLegacyProtect)
+diff --git a/v2rayN/ServiceLib/Handler/Builder/NodeValidator.cs b/v2rayN/ServiceLib/Handler/Builder/NodeValidator.cs
+index 3910deb..ade8614 100644
+--- a/v2rayN/ServiceLib/Handler/Builder/NodeValidator.cs
++++ b/v2rayN/ServiceLib/Handler/Builder/NodeValidator.cs
+@@ -36,6 +36,16 @@ public class NodeValidator
+             return;
+         }
+ 
++        if (item.ConfigType is EConfigType.Veilway)
++        {
++            v.Assert(!item.Address.IsNullOrEmpty(), string.Format(ResUI.MsgInvalidProperty, ResUI.TbAddress));
++            v.Assert(item.Port is > 0 and <= 65535, string.Format(ResUI.MsgInvalidProperty, ResUI.TbPort));
++            v.Assert(!item.Password.IsNullOrEmpty(), "Client Private Key is required");
++            var extra = item.GetProtocolExtra();
++            v.Assert(!extra.WgPublicKey.IsNullOrEmpty(), "Server Public Key is required");
++            return;
++        }
++
+         if (item.ConfigType is EConfigType.Outbound)
+         {
+             if (item.CoreType != coreType)
+diff --git a/v2rayN/ServiceLib/Handler/ConnectionHandler.cs b/v2rayN/ServiceLib/Handler/ConnectionHandler.cs
+index a48bb1d..dab1bf7 100644
+--- a/v2rayN/ServiceLib/Handler/ConnectionHandler.cs
++++ b/v2rayN/ServiceLib/Handler/ConnectionHandler.cs
+@@ -64,7 +64,10 @@ public static class ConnectionHandler
+         try
+         {
+             using var client = HttpClientHelper.Instance.GetHttpClient(useProxy);
+-            responseTime = await GetRealPingTime(client, cancellationToken);
++            var timeout = useProxy && AppManager.Instance.RunningCoreType == ECoreType.veilway
++                ? TimeSpan.FromSeconds(15)
++                : Global.LocalFetch;
++            responseTime = await GetRealPingTime(client, cancellationToken, timeout);
+         }
+         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+         {
+@@ -77,18 +80,18 @@ public static class ConnectionHandler
+         return responseTime;
+     }
+ 
+-    public static async Task<int> GetRealPingTime(HttpClient client, CancellationToken cancellationToken = default)
++    public static async Task<int> GetRealPingTime(HttpClient client, CancellationToken cancellationToken = default, TimeSpan? timeout = null)
+     {
+         var url = ConfigTextHandler.Config.SpeedTestItem.SpeedPingTestUrl;
+         var responseTime = -1;
++        List<int> oneTime = [];
+         try
+         {
+             using var timeoutCts = new CancellationTokenSource();
+-            timeoutCts.CancelAfter(Global.LocalFetch);
++            timeoutCts.CancelAfter(timeout ?? Global.LocalFetch);
+             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+             var linkedToken = linkedCts.Token;
+ 
+-            List<int> oneTime = [];
+             for (var i = 0; i < 2; i++)
+             {
+                 var timer = Stopwatch.StartNew();
+@@ -97,7 +100,6 @@ public static class ConnectionHandler
+                 oneTime.Add((int)timer.Elapsed.TotalMilliseconds);
+                 await Task.Delay(100, linkedToken);
+             }
+-            responseTime = oneTime.Where(x => x > 0).OrderBy(x => x).FirstOrDefault();
+         }
+         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+         {
+@@ -107,6 +109,10 @@ public static class ConnectionHandler
+         {
+             // Ignore
+         }
++        if (oneTime.Count > 0)
++        {
++            responseTime = oneTime.Where(x => x > 0).OrderBy(x => x).FirstOrDefault(-1);
++        }
+         return responseTime;
+     }
+ 
+diff --git a/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs b/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
+index c130005..8e79ccf 100644
+--- a/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
++++ b/v2rayN/ServiceLib/Handler/CoreConfigHandler.cs
+@@ -13,7 +13,11 @@ public static class CoreConfigHandler
+         var result = new RetResult();
+         var node = context.Node;
+ 
+-        if (node.ConfigType == EConfigType.Custom)
++        if (node.ConfigType == EConfigType.Veilway)
++        {
++            result = VeilwayFmt.GenerateCoreConfig(node);
++        }
++        else if (node.ConfigType == EConfigType.Custom)
+         {
+             result = node.CoreType switch
+             {
+@@ -136,7 +140,13 @@ public static class CoreConfigHandler
+         var port = Utils.GetFreePort(initPort + testItem.QueueNum);
+         testItem.Port = port;
+ 
+-        if (context.RunCoreType == ECoreType.sing_box)
++        if (context.RunCoreType == ECoreType.veilway)
++        {
++            var testNode = JsonUtils.DeepCopy(context.Node);
++            testNode.PreSocksPort = port;
++            result = VeilwayFmt.GenerateCoreConfig(testNode);
++        }
++        else if (context.RunCoreType == ECoreType.sing_box)
+         {
+             result = new CoreConfigSingboxService(context).GenerateClientSpeedtestConfig(port);
+         }
+diff --git a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+index cc13ab1..431afc5 100644
+--- a/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Data/ConfigDbHandler.cs
+@@ -73,6 +73,7 @@ public static class ConfigDbHandler
+             EConfigType.Anytls => await AddAnytlsServer(item),
+             EConfigType.Naive => await AddNaiveServer(item),
+             EConfigType.MASQUE => await AddMasqueServer(item),
++            EConfigType.Veilway => await AddVeilwayServer(item),
+             _ => -1,
+         };
+         return ret;
+@@ -781,6 +782,64 @@ public static class ConfigDbHandler
+         return 0;
+     }
+ 
++    public static async Task<int> AddVeilwayServer(ProfileItem profileItem, bool toFile = true)
++    {
++        profileItem.ConfigType = EConfigType.Veilway;
++        profileItem.CoreType = ECoreType.veilway;
++
++        profileItem.Address = profileItem.Address.TrimEx();
++        profileItem.Password = profileItem.Password.TrimEx();
++        profileItem.Sni = profileItem.Sni.TrimEx();
++
++        var extra = profileItem.GetProtocolExtra();
++        var transport = extra.VeilwayTransport?.Trim().ToLowerInvariant();
++        if (transport.IsNullOrEmpty())
++        {
++            transport = VeilwayFmt.DefaultTransport;
++        }
++
++        profileItem.Network = transport;
++        if (profileItem.PreSocksPort is null or <= 0 or > 65535)
++        {
++            profileItem.PreSocksPort = VeilwayFmt.DefaultPreSocksPort;
++        }
++        profileItem.DisplayLog = true;
++
++        profileItem.SetProtocolExtra(extra with
++        {
++            WgPublicKey = extra.WgPublicKey?.TrimEx(),
++            WgPresharedKey = extra.WgPresharedKey?.TrimEx().NullIfEmpty(),
++            WgInterfaceAddress = extra.WgInterfaceAddress?.TrimEx().IsNullOrEmpty() == false
++                ? extra.WgInterfaceAddress.TrimEx()
++                : "10.77.0.2/32",
++            WgMtu = extra.WgMtu is null or <= 0 ? 1280 : extra.WgMtu,
++            WgDns = extra.WgDns?.TrimEx().IsNullOrEmpty() == false
++                ? extra.WgDns.TrimEx()
++                : "1.1.1.1, 8.8.8.8",
++            VeilwayTransport = transport,
++            VeilwayHost = extra.VeilwayHost?.TrimEx().NullIfEmpty(),
++            VeilwayPath = extra.VeilwayPath?.TrimEx().NullIfEmpty(),
++            VeilwayTransportPublicKey = extra.VeilwayTransportPublicKey?.TrimEx().NullIfEmpty(),
++            VeilwayTransportSecret = extra.VeilwayTransportSecret?.TrimEx().NullIfEmpty(),
++            VeilwayCookie = extra.VeilwayCookie?.TrimEx().NullIfEmpty(),
++            VeilwayShape = extra.VeilwayShape?.TrimEx().NullIfEmpty(),
++            VeilwayPins = extra.VeilwayPins?.TrimEx().NullIfEmpty(),
++            VeilwayHttp2 = extra.VeilwayHttp2?.TrimEx().IsNullOrEmpty() == false
++                ? extra.VeilwayHttp2.TrimEx().ToLowerInvariant()
++                : "fetch",
++            VeilwayKeepalive = extra.VeilwayKeepalive is null or <= 0 ? 25 : extra.VeilwayKeepalive,
++        });
++
++        if (profileItem.Address.IsNullOrEmpty() || profileItem.Password.IsNullOrEmpty()
++            || profileItem.GetProtocolExtra().WgPublicKey.IsNullOrEmpty())
++        {
++            return -1;
++        }
++
++        await AddServerCommon(profileItem, toFile);
++        return 0;
++    }
++
+     /// <summary>
+     /// Sort the server list by the specified column
+     /// Updates the sort order in the profile extension data
+@@ -1033,7 +1092,9 @@ public static class ConfigDbHandler
+             }
+         }
+ 
+-        if (profileItem.Network.IsNotEmpty() && !Global.Networks.Contains(profileItem.Network))
++        if (profileItem.ConfigType != EConfigType.Veilway
++            && profileItem.Network.IsNotEmpty()
++            && !Global.Networks.Contains(profileItem.Network))
+         {
+             profileItem.Network = Global.DefaultNetwork;
+         }
+@@ -1398,6 +1459,30 @@ public static class ConfigDbHandler
+     /// <param name="subid">Subscription ID to associate with the servers</param>
+     /// <param name="isSub">Whether this is from a subscription</param>
+     /// <returns>Number of successfully imported servers or -1 if failed</returns>
++    private static async Task<string> ExpandVeilwaySubLinksAsync(string strData)
++    {
++        var lines = strData.Split(Environment.NewLine.ToCharArray()).Where(t => !t.IsNullOrEmpty()).ToList();
++        if (!lines.Any(VeilwayFmt.IsVeilwaySubLink))
++        {
++            return strData;
++        }
++
++        var expanded = new List<string>(lines.Count);
++        foreach (var line in lines)
++        {
++            if (VeilwayFmt.IsVeilwaySubLink(line))
++            {
++                var uris = await VeilwayFmt.ResolveSubscriptionAsync(line);
++                expanded.AddRange(uris);
++            }
++            else
++            {
++                expanded.Add(line);
++            }
++        }
++        return string.Join(Environment.NewLine, expanded);
++    }
++
+     private static async Task<int> AddBatchServersCommon(string strData, string subid, bool isSub)
+     {
+         if (strData.IsNullOrEmpty())
+@@ -1405,6 +1490,12 @@ public static class ConfigDbHandler
+             return -1;
+         }
+ 
++        strData = await ExpandVeilwaySubLinksAsync(strData);
++        if (strData.IsNullOrEmpty())
++        {
++            return -1;
++        }
++
+         var subFilter = string.Empty;
+         var preResolver = string.Empty;
+         if (isSub && subid.IsNotEmpty())
+@@ -1427,7 +1518,7 @@ public static class ConfigDbHandler
+         // Subscriptions are added sequentially because they write to the database.
+         if (!isSub)
+         {
+-            foreach (var str in arrData.Where(t => t.StartsWith(Global.HttpsProtocol) || t.StartsWith(Global.HttpProtocol)))
++            foreach (var str in arrData.Where(t => (t.StartsWith(Global.HttpsProtocol) || t.StartsWith(Global.HttpProtocol)) && !VeilwayFmt.IsVeilwaySubLink(t)))
+             {
+                 if (await AddSubItem(str) == 0)
+                 {
+@@ -1444,7 +1535,7 @@ public static class ConfigDbHandler
+             {
+                 var str = arrData[index];
+                 //maybe sub
+-                if (!isSub && (str.StartsWith(Global.HttpsProtocol) || str.StartsWith(Global.HttpProtocol)))
++                if (!isSub && (str.StartsWith(Global.HttpsProtocol) || str.StartsWith(Global.HttpProtocol)) && !VeilwayFmt.IsVeilwaySubLink(str))
+                 {
+                     return;
+                 }
+@@ -1507,6 +1598,7 @@ public static class ConfigDbHandler
+                 EConfigType.Anytls => await AddAnytlsServer(profileItem, false),
+                 EConfigType.Naive => await AddNaiveServer(profileItem, false),
+                 EConfigType.MASQUE => await AddMasqueServer(profileItem, false),
++                EConfigType.Veilway => await AddVeilwayServer(profileItem, false),
+                 _ => -1,
+             };
+ 
+@@ -1861,6 +1953,7 @@ public static class ConfigDbHandler
+                     EConfigType.Anytls => await AddAnytlsServer(profileItem, false),
+                     EConfigType.Naive => await AddNaiveServer(profileItem, false),
+                     EConfigType.MASQUE => await AddMasqueServer(profileItem, false),
++                    EConfigType.Veilway => await AddVeilwayServer(profileItem, false),
+                     EConfigType.PolicyGroup or EConfigType.ProxyChain => await AddServerCommon(profileItem, false),
+                     EConfigType.Outbound => await AddCustomOutboundServer(profileItem, true, false),
+                     _ => -1,
+diff --git a/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs b/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
+index f221046..08a5972 100644
+--- a/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
++++ b/v2rayN/ServiceLib/Handler/Fmt/FmtHandler.cs
+@@ -20,6 +20,8 @@ public class FmtHandler
+                 EConfigType.WireGuard => WireguardFmt.ToUri(item),
+                 EConfigType.Anytls => AnytlsFmt.ToUri(item),
+                 EConfigType.Naive => NaiveFmt.ToUri(item),
++                EConfigType.Veilway => VeilwayFmt.ToUri(item),
++                EConfigType.Custom when item.CoreType == ECoreType.veilway => VeilwayFmt.ToUri(item),
+                 _ => null,
+             };
+ 
+@@ -95,6 +97,10 @@ public class FmtHandler
+             {
+                 return NaiveFmt.Resolve(str, out msg);
+             }
++            else if (str.StartsWith(Global.VeilwayProtocolShare, StringComparison.OrdinalIgnoreCase))
++            {
++                return VeilwayFmt.Resolve(str, out msg);
++            }
+             else
+             {
+                 msg = ResUI.NonvmessOrssProtocol;
+diff --git a/v2rayN/ServiceLib/Manager/AppManager.cs b/v2rayN/ServiceLib/Manager/AppManager.cs
+index 902e859..5c84286 100644
+--- a/v2rayN/ServiceLib/Manager/AppManager.cs
++++ b/v2rayN/ServiceLib/Manager/AppManager.cs
+@@ -193,6 +193,10 @@ public sealed class AppManager
+ 
+     public ECoreType GetCoreType(ProfileItem? profileItem, EConfigType eConfigType)
+     {
++        if (eConfigType == EConfigType.Veilway || profileItem?.ConfigType == EConfigType.Veilway)
++        {
++            return ECoreType.veilway;
++        }
+         if (profileItem?.CoreType != null)
+         {
+             return (ECoreType)profileItem.CoreType;
+diff --git a/v2rayN/ServiceLib/Manager/CoreInfoManager.cs b/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
+index e417028..ca257db 100644
+--- a/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
++++ b/v2rayN/ServiceLib/Manager/CoreInfoManager.cs
+@@ -292,6 +292,17 @@ public sealed class CoreInfoManager
+                         { "MIERU_CONFIG_JSON_FILE", "{0}" },
+                     },
+                 },
++
++                new CoreInfo
++                {
++                    CoreType = ECoreType.veilway,
++                    CoreExes = ["veilway-core", "veilway"],
++                    Arguments = "-c {0}",
++                    Url = GetCoreUrl(ECoreType.veilway),
++                    Match = "veilway-core",
++                    VersionArg = "-v",
++                    AbsolutePath = false,
++                },
+         ];
+     }
+ 
+diff --git a/v2rayN/ServiceLib/Models/Entities/ProtocolExtraItem.cs b/v2rayN/ServiceLib/Models/Entities/ProtocolExtraItem.cs
+index a149c2a..c2b5221 100644
+--- a/v2rayN/ServiceLib/Models/Entities/ProtocolExtraItem.cs
++++ b/v2rayN/ServiceLib/Models/Entities/ProtocolExtraItem.cs
+@@ -62,4 +62,17 @@ public record ProtocolExtraItem
+ 
+     // custom outbound
+     public bool? IsSingboxEndpoint { get; init; }
++
++    // veilway
++    public string? VeilwayTransport { get; init; }
++    public string? VeilwayHost { get; init; }
++    public string? VeilwayPath { get; init; }
++    public string? VeilwayTransportPublicKey { get; init; }
++    public string? VeilwayTransportSecret { get; init; }
++    public string? VeilwayCookie { get; init; }
++    public string? VeilwayShape { get; init; }
++    public string? VeilwayPins { get; init; }
++    public string? VeilwayHttp2 { get; init; }
++    public bool? VeilwaySelfSigned { get; init; }
++    public int? VeilwayKeepalive { get; init; }
+ }
+diff --git a/v2rayN/ServiceLib/Services/SpeedtestService.cs b/v2rayN/ServiceLib/Services/SpeedtestService.cs
+index 6de1d63..e811e5d 100644
+--- a/v2rayN/ServiceLib/Services/SpeedtestService.cs
++++ b/v2rayN/ServiceLib/Services/SpeedtestService.cs
+@@ -204,8 +204,8 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+     private async Task RunTcpingAsync(List<ServerTestItem> selecteds,
+         ConcurrentDictionary<string, byte> completedIds, CancellationToken ct = default)
+     {
+-        var pageSize = Math.Min(selecteds.Count, _speedTestPageSize);
+-        var lstBatch = GetTestBatchItem(selecteds, pageSize);
++        var pageSize = Math.Max(Math.Min(selecteds.Count, _speedTestPageSize), 1);
++        var lstBatch = selecteds.Chunk(pageSize).Select(c => c.ToList()).ToList();
+ 
+         foreach (var lst in lstBatch)
+         {
+@@ -244,6 +244,18 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+     private async Task RunRealPingBatchAsync(List<ServerTestItem> lstSelected,
+         ConcurrentDictionary<string, byte> completedIds, int pageSize = 0, CancellationToken ct = default)
+     {
++        var veilwayItems = lstSelected.Where(t => t.CoreType == ECoreType.veilway).ToList();
++        var otherItems = lstSelected.Where(t => t.CoreType != ECoreType.veilway).ToList();
++        if (veilwayItems.Count > 0)
++        {
++            await RunMixedTestAsync(veilwayItems, completedIds, Math.Min(4, veilwayItems.Count), false, ct);
++        }
++        if (otherItems.Count == 0)
++        {
++            return;
++        }
++        lstSelected = otherItems;
++
+         if (pageSize <= 0)
+         {
+             pageSize = Math.Min(lstSelected.Count, _speedTestPageSize);
+@@ -340,9 +352,82 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+         return true;
+     }
+ 
++    private static async Task WaitForLocalPortAsync(int port, int maxWaitMs, CancellationToken ct)
++    {
++        var deadline = Environment.TickCount64 + maxWaitMs;
++        while (Environment.TickCount64 < deadline)
++        {
++            ct.ThrowIfCancellationRequested();
++            try
++            {
++                using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
++                using var probeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
++                probeCts.CancelAfter(250);
++                await sock.ConnectAsync(IPAddress.Loopback, port, probeCts.Token).ConfigureAwait(false);
++                return;
++            }
++            catch (OperationCanceledException) when (ct.IsCancellationRequested)
++            {
++                throw;
++            }
++            catch
++            {
++                await Task.Delay(150, ct).ConfigureAwait(false);
++            }
++        }
++    }
++
+     private async Task RunUdpTestBatchAsync(List<ServerTestItem> lstSelected,
+         ConcurrentDictionary<string, byte> completedIds, int pageSize = 0, CancellationToken ct = default)
+     {
++        var veilwayItems = lstSelected.Where(t => t.CoreType == ECoreType.veilway).ToList();
++        var otherItems = lstSelected.Where(t => t.CoreType != ECoreType.veilway).ToList();
++        if (veilwayItems.Count > 0)
++        {
++            var parallelOptions = new ParallelOptions
++            {
++                MaxDegreeOfParallelism = Math.Min(4, veilwayItems.Count),
++                CancellationToken = ct,
++            };
++            await Parallel.ForEachAsync(veilwayItems, parallelOptions, async (it, innerCt) =>
++            {
++                ProcessService? processService = null;
++                try
++                {
++                    processService = await CoreManager.Instance.LoadCoreConfigSpeedtest(it);
++                    if (processService is null)
++                    {
++                        await UpdateFunc(it.IndexId, "-1");
++                        completedIds.TryAdd(it.IndexId, 0);
++                        return;
++                    }
++                    await WaitForLocalPortAsync(it.Port, 4000, innerCt);
++                    await Task.Delay(400, innerCt);
++                    await DoUdpTest(it, completedIds, innerCt);
++                }
++                catch (OperationCanceledException) when (ct.IsCancellationRequested)
++                {
++                    throw;
++                }
++                catch (Exception ex)
++                {
++                    Logging.SaveLog(_tag, ex);
++                }
++                finally
++                {
++                    if (processService != null)
++                    {
++                        await processService.StopAsync();
++                    }
++                }
++            });
++        }
++        if (otherItems.Count == 0)
++        {
++            return;
++        }
++        lstSelected = otherItems;
++
+         if (pageSize <= 0)
+         {
+             pageSize = Math.Min(lstSelected.Count, _speedTestPageSize);
+@@ -451,11 +536,20 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+                 processService = await CoreManager.Instance.LoadCoreConfigSpeedtest(it);
+                 if (processService is null)
+                 {
+-                    await UpdateFunc(it.IndexId, "", ResUI.FailedToRunCore);
++                    await UpdateFunc(it.IndexId, blSpeedTest ? "" : "-1", ResUI.FailedToRunCore);
++                    completedIds.TryAdd(it.IndexId, 0);
+                     return;
+                 }
+ 
+-                await Task.Delay(1000, innerCt);
++                if (it.CoreType == ECoreType.veilway)
++                {
++                    await WaitForLocalPortAsync(it.Port, 4000, innerCt);
++                    await Task.Delay(400, innerCt);
++                }
++                else
++                {
++                    await Task.Delay(1000, innerCt);
++                }
+ 
+                 var delay = await DoRealPing(it, completedIds, innerCt);
+                 if (blSpeedTest)
+@@ -494,10 +588,11 @@ public class SpeedtestService(Config config, Func<SpeedTestResult, Task> updateF
+         var responseTime = -1;
+         try
+         {
++            var pingTimeout = it.CoreType == ECoreType.veilway ? TimeSpan.FromSeconds(15) : Global.LocalFetch;
+             using var handler = HttpClientHelper.CreateProxySocketsHttpHandler(it.Port, new());
+-            handler.ConnectTimeout = Global.LocalFetch;
++            handler.ConnectTimeout = pingTimeout;
+             using var client = new HttpClient(handler, false);
+-            responseTime = await ConnectionHandler.GetRealPingTime(client, ct);
++            responseTime = await ConnectionHandler.GetRealPingTime(client, ct, pingTimeout);
+ 
+             ProfileExManager.Instance.SetTestDelay(it.IndexId, responseTime);
+             await UpdateFunc(it.IndexId, responseTime.ToString());
+diff --git a/v2rayN/ServiceLib/ViewModels/AddServerViewModel.cs b/v2rayN/ServiceLib/ViewModels/AddServerViewModel.cs
+index c85e03a..88147ae 100644
+--- a/v2rayN/ServiceLib/ViewModels/AddServerViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/AddServerViewModel.cs
+@@ -114,6 +114,39 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+     [Reactive]
+     public partial string WarpAddress { get; set; }
+ 
++    [Reactive]
++    public partial string VeilwayTransport { get; set; }
++
++    [Reactive]
++    public partial string VeilwayHost { get; set; }
++
++    [Reactive]
++    public partial string VeilwayPath { get; set; }
++
++    [Reactive]
++    public partial string VeilwayTransportPublicKey { get; set; }
++
++    [Reactive]
++    public partial string VeilwayTransportSecret { get; set; }
++
++    [Reactive]
++    public partial string VeilwayCookie { get; set; }
++
++    [Reactive]
++    public partial string VeilwayShape { get; set; }
++
++    [Reactive]
++    public partial string VeilwayPins { get; set; }
++
++    [Reactive]
++    public partial string VeilwayHttp2 { get; set; }
++
++    [Reactive]
++    public partial bool VeilwaySelfSigned { get; set; }
++
++    [Reactive]
++    public partial int VeilwayKeepalive { get; set; }
++
+     [Reactive]
+     public partial string Network { get; set; }
+ 
+@@ -377,7 +410,20 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+ 
+         if (profileItem.IndexId.IsNullOrEmpty())
+         {
+-            profileItem.Network = Global.DefaultNetwork;
++            if (profileItem.ConfigType == EConfigType.Veilway)
++            {
++                profileItem.CoreType = ECoreType.veilway;
++                if (profileItem.Port <= 0)
++                {
++                    profileItem.Port = 443;
++                }
++                profileItem.PreSocksPort = VeilwayFmt.DefaultPreSocksPort;
++                profileItem.Network = VeilwayFmt.DefaultTransport;
++            }
++            else
++            {
++                profileItem.Network = Global.DefaultNetwork;
++            }
+             profileItem.StreamSecurity = "";
+             SelectedSource = profileItem;
+         }
+@@ -406,10 +452,10 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+         SsMethod = protocolExtra.SsMethod ?? string.Empty;
+         WgPublicKey = protocolExtra.WgPublicKey ?? string.Empty;
+         WgPresharedKey = protocolExtra.WgPresharedKey ?? string.Empty;
+-        WgInterfaceAddress = protocolExtra.WgInterfaceAddress ?? string.Empty;
++        WgInterfaceAddress = protocolExtra.WgInterfaceAddress ?? (SelectedSource?.ConfigType == EConfigType.Veilway ? "10.77.0.2/32" : string.Empty);
+         WgReserved = protocolExtra.WgReserved ?? string.Empty;
+         WgMtu = protocolExtra.WgMtu ?? 1280;
+-        WgDns = protocolExtra.WgDns ?? string.Empty;
++        WgDns = protocolExtra.WgDns ?? (SelectedSource?.ConfigType == EConfigType.Veilway ? "1.1.1.1, 8.8.8.8" : string.Empty);
+         Uot = protocolExtra.Uot ?? false;
+         CongestionControl = protocolExtra.CongestionControl ?? string.Empty;
+         InsecureConcurrency = protocolExtra.InsecureConcurrency > 0 ? protocolExtra.InsecureConcurrency : null;
+@@ -423,6 +469,17 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+         WarpPublicKey = protocolExtra.WarpPublicKey ?? string.Empty;
+         WarpPrivateKey = protocolExtra.WarpPrivateKey ?? string.Empty;
+         WarpAddress = protocolExtra.WarpAddress ?? string.Empty;
++        VeilwayTransport = protocolExtra.VeilwayTransport?.IsNullOrEmpty() == false ? protocolExtra.VeilwayTransport : VeilwayFmt.DefaultTransport;
++        VeilwayHost = protocolExtra.VeilwayHost ?? string.Empty;
++        VeilwayPath = protocolExtra.VeilwayPath ?? (SelectedSource?.ConfigType == EConfigType.Veilway ? "/wg" : string.Empty);
++        VeilwayTransportPublicKey = protocolExtra.VeilwayTransportPublicKey ?? string.Empty;
++        VeilwayTransportSecret = protocolExtra.VeilwayTransportSecret ?? string.Empty;
++        VeilwayCookie = protocolExtra.VeilwayCookie ?? string.Empty;
++        VeilwayShape = protocolExtra.VeilwayShape ?? string.Empty;
++        VeilwayPins = protocolExtra.VeilwayPins ?? string.Empty;
++        VeilwayHttp2 = protocolExtra.VeilwayHttp2?.IsNullOrEmpty() == false ? protocolExtra.VeilwayHttp2 : "fetch";
++        VeilwaySelfSigned = protocolExtra.VeilwaySelfSigned ?? false;
++        VeilwayKeepalive = protocolExtra.VeilwayKeepalive is > 0 ? protocolExtra.VeilwayKeepalive.Value : 25;
+ 
+         RawHeaderType = transport.RawHeaderType ?? Global.None;
+         Host = transport.Host ?? string.Empty;
+@@ -535,16 +592,25 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+             NoticeManager.Instance.Enqueue(ResUI.InvalidHttpOutboundHeaders);
+             return;
+         }
+-        SelectedSource.CoreType = CoreType.IsNullOrEmpty() ? null : Enum.Parse<ECoreType>(CoreType);
++        SelectedSource.CoreType = SelectedSource.ConfigType == EConfigType.Veilway
++            ? ECoreType.veilway
++            : (CoreType.IsNullOrEmpty() ? null : Enum.Parse<ECoreType>(CoreType));
+         SelectedSource.AllowInsecure = AllowInsecure ? Global.StringTrue : Global.StringFalse;
+         SelectedSource.MuxEnabled = MuxEnabled;
+         SelectedSource.Cert = Cert.IsNullOrEmpty() ? string.Empty : Cert;
+         SelectedSource.CertSha = CertSha.IsNullOrEmpty() ? string.Empty : CertSha;
+-        if (!Global.Networks.Contains(Network))
++        if (SelectedSource.ConfigType == EConfigType.Veilway)
++        {
++            SelectedSource.Network = VeilwayTransport.IsNullOrEmpty() ? VeilwayFmt.DefaultTransport : VeilwayTransport.Trim().ToLowerInvariant();
++        }
++        else
+         {
+-            Network = Global.DefaultNetwork;
++            if (!Global.Networks.Contains(Network))
++            {
++                Network = Global.DefaultNetwork;
++            }
++            SelectedSource.Network = Network;
+         }
+-        SelectedSource.Network = Network;
+ 
+         var transport = new TransportExtraItem
+         {
+@@ -600,6 +666,17 @@ public partial class AddServerViewModel : MyReactiveObject, ICloseable
+             WarpPublicKey = WarpPublicKey.NullIfEmpty(),
+             WarpPrivateKey = WarpPrivateKey.NullIfEmpty(),
+             WarpAddress = WarpAddress.NullIfEmpty(),
++            VeilwayTransport = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayTransport.NullIfEmpty() : null,
++            VeilwayHost = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayHost.NullIfEmpty() : null,
++            VeilwayPath = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayPath.NullIfEmpty() : null,
++            VeilwayTransportPublicKey = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayTransportPublicKey.NullIfEmpty() : null,
++            VeilwayTransportSecret = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayTransportSecret.NullIfEmpty() : null,
++            VeilwayCookie = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayCookie.NullIfEmpty() : null,
++            VeilwayShape = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayShape.NullIfEmpty() : null,
++            VeilwayPins = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayPins.NullIfEmpty() : null,
++            VeilwayHttp2 = SelectedSource.ConfigType == EConfigType.Veilway ? VeilwayHttp2.NullIfEmpty() : null,
++            VeilwaySelfSigned = SelectedSource.ConfigType == EConfigType.Veilway && VeilwaySelfSigned ? true : null,
++            VeilwayKeepalive = SelectedSource.ConfigType == EConfigType.Veilway && VeilwayKeepalive > 0 ? VeilwayKeepalive : null,
+         });
+         SelectedSource.SetTransportExtra(transport);
+ 
+diff --git a/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs b/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
+index a676fb1..af98a3f 100644
+--- a/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
++++ b/v2rayN/ServiceLib/ViewModels/MainWindowViewModel.cs
+@@ -34,6 +34,7 @@ public partial class MainWindowViewModel : MyReactiveObject
+     public ReactiveCommand<RxVoid, RxVoid> AddAnytlsServerCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> AddNaiveServerCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> AddMasqueServerCmd { get; }
++    public ReactiveCommand<RxVoid, RxVoid> AddVeilwayServerCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> AddCustomServerCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> AddCustomOutboundServerCmd { get; }
+     public ReactiveCommand<RxVoid, RxVoid> AddPolicyGroupServerCmd { get; }
+@@ -147,6 +148,10 @@ public partial class MainWindowViewModel : MyReactiveObject
+         {
+             await AddServerAsync(EConfigType.MASQUE);
+         });
++        AddVeilwayServerCmd = ReactiveCommand.CreateFromTask(async () =>
++        {
++            await AddServerAsync(EConfigType.Veilway);
++        });
+         AddCustomServerCmd = ReactiveCommand.CreateFromTask(async () =>
+         {
+             await AddServerAsync(EConfigType.Custom);
+diff --git a/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml b/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml
+index 03b9b8d..3c8692b 100644
+--- a/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml
++++ b/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml
+@@ -892,6 +892,261 @@
+                     </Button>
+                 </Grid>
+ 
++                <Grid
++                    x:Name="gridVeilway"
++                    Grid.Row="2"
++                    ColumnDefinitions="300,Auto"
++                    IsVisible="False"
++                    RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto">
++
++                    <TextBlock
++                        Grid.Row="1"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="Veilway Transport" />
++                    <ComboBox
++                        x:Name="cmbVeilwayTransport"
++                        Grid.Row="1"
++                        Grid.Column="1"
++                        Width="240"
++                        Margin="{StaticResource Margin4}"
++                        HorizontalAlignment="Left" />
++
++                    <TextBlock
++                        Grid.Row="2"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbPrivateKey}" />
++                    <TextBox
++                        x:Name="txtVeilwayPrivateKey"
++                        Grid.Row="2"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="WireGuard Client Private Key (base64)" />
++
++                    <TextBlock
++                        Grid.Row="3"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbPublicKey}" />
++                    <TextBox
++                        x:Name="txtVeilwayPublicKey"
++                        Grid.Row="3"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="Server WireGuard Public Key (pbk)" />
++
++                    <TextBlock
++                        Grid.Row="4"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="TLS SNI" />
++                    <TextBox
++                        x:Name="txtVeilwaySni"
++                        Grid.Row="4"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="e.g. your-domain.trycloudflare.com" />
++
++                    <TextBlock
++                        Grid.Row="5"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="HTTP Host" />
++                    <TextBox
++                        x:Name="txtVeilwayHost"
++                        Grid.Row="5"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="Host header (e.g. domain when Address is Clean IP)" />
++
++                    <TextBlock
++                        Grid.Row="6"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbPath}" />
++                    <TextBox
++                        x:Name="txtVeilwayPath"
++                        Grid.Row="6"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="/wg or /veilway-ws-tunnel" />
++
++                    <TextBlock
++                        Grid.Row="7"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbLocalAddress}" />
++                    <TextBox
++                        x:Name="txtVeilwayAddr"
++                        Grid.Row="7"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="10.77.0.2/32" />
++
++                    <TextBlock
++                        Grid.Row="8"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="MTU / Keepalive (s)" />
++                    <StackPanel
++                        Grid.Row="8"
++                        Grid.Column="1"
++                        Orientation="Horizontal">
++                        <TextBox
++                            x:Name="txtVeilwayMtu"
++                            Width="120"
++                            Margin="{StaticResource Margin4}"
++                            PlaceholderText="1280" />
++                        <TextBox
++                            x:Name="txtVeilwayKeepalive"
++                            Width="120"
++                            Margin="{StaticResource Margin4}"
++                            PlaceholderText="25" />
++                    </StackPanel>
++
++                    <TextBlock
++                        Grid.Row="9"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbDNS}" />
++                    <TextBox
++                        x:Name="txtVeilwayDns"
++                        Grid.Row="9"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="1.1.1.1, 8.8.8.8" />
++
++                    <TextBlock
++                        Grid.Row="10"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="Transport Public Key (tpk)" />
++                    <TextBox
++                        x:Name="txtVeilwayTpk"
++                        Grid.Row="10"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="For native Veilway transports (ws / ws-plain / faketls / etc.)" />
++
++                    <TextBlock
++                        Grid.Row="11"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="Transport Secret" />
++                    <TextBox
++                        x:Name="txtVeilwaySecret"
++                        Grid.Row="11"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="32-byte key (base64/hex) for native Veilway transports" />
++
++                    <TextBlock
++                        Grid.Row="12"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="{x:Static resx:ResUI.TbPreSharedKey}" />
++                    <TextBox
++                        x:Name="txtVeilwayPsk"
++                        Grid.Row="12"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="Optional WireGuard PSK" />
++
++                    <TextBlock
++                        Grid.Row="13"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="HTTP/2 / Shape Preset" />
++                    <StackPanel
++                        Grid.Row="13"
++                        Grid.Column="1"
++                        Orientation="Horizontal">
++                        <ComboBox
++                            x:Name="cmbVeilwayHttp2"
++                            Width="140"
++                            Margin="{StaticResource Margin4}" />
++                        <ComboBox
++                            x:Name="cmbVeilwayShape"
++                            Width="200"
++                            Margin="{StaticResource Margin4}"
++                            PlaceholderText="Shape (fronted-shaped)" />
++                    </StackPanel>
++
++                    <TextBlock
++                        Grid.Row="14"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="Cookie (ws-plain)" />
++                    <TextBox
++                        x:Name="txtVeilwayCookie"
++                        Grid.Row="14"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="vw_session_id" />
++
++                    <TextBlock
++                        Grid.Row="15"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="Cert SHA-256 Pins" />
++                    <TextBox
++                        x:Name="txtVeilwayPins"
++                        Grid.Row="15"
++                        Grid.Column="1"
++                        Width="400"
++                        Margin="{StaticResource Margin4}"
++                        PlaceholderText="Optional comma-separated SHA-256 pins" />
++
++                    <TextBlock
++                        Grid.Row="16"
++                        Grid.Column="0"
++                        Margin="{StaticResource Margin4}"
++                        VerticalAlignment="Center"
++                        Text="TLS Verification" />
++                    <StackPanel
++                        Grid.Row="16"
++                        Grid.Column="1"
++                        VerticalAlignment="Center"
++                        Orientation="Horizontal"
++                        Spacing="16">
++                        <CheckBox
++                            x:Name="chkVeilwaySelfSigned"
++                            Margin="{StaticResource Margin4}"
++                            Content="Self-Signed" />
++                        <CheckBox
++                            x:Name="chkVeilwayInsecure"
++                            Margin="{StaticResource Margin4}"
++                            Content="Allow Insecure" />
++                    </StackPanel>
++                </Grid>
++
+                 <Separator
+                     x:Name="sepa2"
+                     Grid.Row="3"
+diff --git a/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml.cs b/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml.cs
+index f6d52a6..4f12f15 100644
+--- a/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml.cs
++++ b/v2rayN/v2rayN.Desktop/Views/AddServerWindow.axaml.cs
+@@ -150,6 +150,28 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
+                             this.Bind(ViewModel, vm => vm.WarpPrivateKey, v => v.txtWarpPrivateKey.Text).DisposeWith(currentTypeDisposables);
+                             this.Bind(ViewModel, vm => vm.WarpAddress, v => v.txtWarpAddress.Text).DisposeWith(currentTypeDisposables);
+                             break;
++
++                        case EConfigType.Veilway:
++                            this.Bind(ViewModel, vm => vm.VeilwayTransport, v => v.cmbVeilwayTransport.SelectedValue).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.SelectedSource.Password, v => v.txtVeilwayPrivateKey.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.WgPublicKey, v => v.txtVeilwayPublicKey.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.SelectedSource.Sni, v => v.txtVeilwaySni.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayHost, v => v.txtVeilwayHost.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayPath, v => v.txtVeilwayPath.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.WgInterfaceAddress, v => v.txtVeilwayAddr.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.WgMtu, v => v.txtVeilwayMtu.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayKeepalive, v => v.txtVeilwayKeepalive.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.WgDns, v => v.txtVeilwayDns.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayTransportPublicKey, v => v.txtVeilwayTpk.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayTransportSecret, v => v.txtVeilwaySecret.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.WgPresharedKey, v => v.txtVeilwayPsk.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayHttp2, v => v.cmbVeilwayHttp2.SelectedValue).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayShape, v => v.cmbVeilwayShape.SelectedValue).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayCookie, v => v.txtVeilwayCookie.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwayPins, v => v.txtVeilwayPins.Text).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.VeilwaySelfSigned, v => v.chkVeilwaySelfSigned.IsChecked).DisposeWith(currentTypeDisposables);
++                            this.Bind(ViewModel, vm => vm.AllowInsecure, v => v.chkVeilwayInsecure.IsChecked).DisposeWith(currentTypeDisposables);
++                            break;
+                     }
+                 })
+                 .DisposeWith(disposables);
+@@ -315,6 +337,18 @@ public partial class AddServerWindow : WindowBase<AddServerViewModel>
+                     profileItem.StreamSecurity = lstStreamSecurity.First();
+                 }
+                 break;
++
++            case EConfigType.Veilway:
++                gridVeilway.IsVisible = true;
++                sepa2.IsVisible = false;
++                gridTransport.IsVisible = false;
++                gridTls.IsVisible = false;
++                gridFinalmask.IsVisible = false;
++                cmbCoreType.IsEnabled = false;
++                cmbVeilwayTransport.ItemsSource = Global.VeilwayTransports;
++                cmbVeilwayHttp2.ItemsSource = Global.VeilwayHttp2Modes;
++                cmbVeilwayShape.ItemsSource = Global.VeilwayShapes;
++                break;
+         }
+         cmbStreamSecurity.ItemsSource = lstStreamSecurity;
+         cmbStreamSecurity.SelectedItem = profileItem.StreamSecurity;
+diff --git a/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml b/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml
+index af580f3..71649b4 100644
+--- a/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml
++++ b/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml
+@@ -46,6 +46,7 @@
+                         <MenuItem x:Name="menuAddHysteria2Server" Header="{x:Static resx:ResUI.menuAddHysteria2Server}" />
+                         <MenuItem x:Name="menuAddWireguardServer" Header="{x:Static resx:ResUI.menuAddWireguardServer}" />
+                         <MenuItem x:Name="menuAddMasqueServer" Header="{x:Static resx:ResUI.menuAddMasqueServer}" />
++                        <MenuItem x:Name="menuAddVeilwayServer" Header="Add [Veilway] server" />
+                         <MenuItem x:Name="menuAddSocksServer" Header="{x:Static resx:ResUI.menuAddSocksServer}" />
+                         <MenuItem x:Name="menuAddHttpServer" Header="{x:Static resx:ResUI.menuAddHttpServer}" />
+                         <Separator />
+diff --git a/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml.cs b/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml.cs
+index be758d6..d4d2d48 100644
+--- a/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml.cs
++++ b/v2rayN/v2rayN.Desktop/Views/MainWindow.axaml.cs
+@@ -55,6 +55,7 @@ public partial class MainWindow : WindowBase<MainWindowViewModel>
+             this.BindCommand(ViewModel, vm => vm.AddAnytlsServerCmd, v => v.menuAddAnytlsServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.AddNaiveServerCmd, v => v.menuAddNaiveServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.AddMasqueServerCmd, v => v.menuAddMasqueServer).DisposeWith(disposables);
++            this.BindCommand(ViewModel, vm => vm.AddVeilwayServerCmd, v => v.menuAddVeilwayServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.AddCustomServerCmd, v => v.menuAddCustomServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.AddCustomOutboundServerCmd, v => v.menuAddCustomOutboundServer).DisposeWith(disposables);
+             this.BindCommand(ViewModel, vm => vm.AddPolicyGroupServerCmd, v => v.menuAddPolicyGroupServer).DisposeWith(disposables);

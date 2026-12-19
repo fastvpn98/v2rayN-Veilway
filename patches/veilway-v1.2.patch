@@ -1,0 +1,97 @@
+diff --git a/crates/veilway-engine/src/import.rs b/crates/veilway-engine/src/import.rs
+index 2da1241..05f41bd 100644
+--- a/crates/veilway-engine/src/import.rs
++++ b/crates/veilway-engine/src/import.rs
+@@ -455,7 +455,16 @@ impl Fetcher {
+ 		if plain {return talk(stream, &request, started, clock).await}
+ 		let config = match trust {
+ 			Trust::Chain => {
+-				let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().map_err(|_| FetchError::Tls)?.with_root_certificates(self.roots.clone()).with_no_client_auth();
++				#[derive(Debug)]
++				struct EnvClockTimeProvider;
++				impl rustls::time_provider::TimeProvider for EnvClockTimeProvider {
++					fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
++						let local = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
++						let off = std::env::var("VEILWAY_CLOCK_OFFSET_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
++						Some(rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(local.saturating_add_signed(off))))
++					}
++				}
++				let mut config = rustls::ClientConfig::builder_with_details(Arc::new(rustls::crypto::ring::default_provider()), Arc::new(EnvClockTimeProvider)).with_safe_default_protocol_versions().map_err(|_| FetchError::Tls)?.with_root_certificates(self.roots.clone()).with_no_client_auth();
+ 				config.alpn_protocols = vec![b"http/1.1".to_vec()];
+ 				config.enable_early_data = false;
+ 				config
+diff --git a/crates/veilway-engine/src/lib.rs b/crates/veilway-engine/src/lib.rs
+index da6d9c1..7765753 100644
+--- a/crates/veilway-engine/src/lib.rs
++++ b/crates/veilway-engine/src/lib.rs
+@@ -236,6 +236,27 @@ impl Tunnel {
+ 		let core = engine::Core::new(engine::Parts {settings, profile: profile.clone(), subscription: Arc::new(subscription.clone()), link, key, store_key, kept, commands: input, from_platform: from, to_platform: to, status: status_tx, events: events.clone(), refused: refused.clone(), woke: woke.clone(), private: agree.private});
+ 		Ok(Self {commands, status, events, into, out, refused, woke, task: tokio::spawn(core.run()), device, gateways})
+ 	}
++
++	/// Creates a `Tunnel` driven by a custom async packet pump (used by `veilway-v2rayn-core` for direct multi-transport configs).
++	pub fn start_direct<F, Fut>(name: String, mtu: u16, device: Vec<IpAddr>, gateways: Vec<IpAddr>, runner: F) -> Self
++	where
++		F: FnOnce(mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>, watch::Sender<Status>) -> Fut,
++		Fut: Future<Output = ()> + Send + 'static,
++	{
++		let (commands, _input) = mpsc::unbounded_channel();
++		let ((into, from), (to, out), (events, _), refused, woke) = (
++			mpsc::channel(engine::QUEUE),
++			mpsc::channel(engine::QUEUE),
++			broadcast::channel(16),
++			Arc::new(AtomicU64::new(0)),
++			Arc::new(AtomicU64::new(0)),
++		);
++		let mut initial = Status::off(name, mtu);
++		initial.state = State::Connected {exit: None};
++		let (status_tx, status) = watch::channel(initial);
++		let task = tokio::spawn(runner(from, to, status_tx));
++		Self {commands, status, events, into, out, refused, woke, task, device, gateways}
++	}
+ 	/// The device's addresses inside the tunnel and the gateways, one per family in the same order, as the signed profile gives them. The gateway answers DNS.
+ 	pub fn addresses(&self) -> (&[IpAddr], &[IpAddr]) {(&self.device, &self.gateways)}
+ 	/// The state of the tunnel and everything an app shows of it.
+diff --git a/crates/veilway-transport/src/tls.rs b/crates/veilway-transport/src/tls.rs
+index 6fe8867..d0586b2 100644
+--- a/crates/veilway-transport/src/tls.rs
++++ b/crates/veilway-transport/src/tls.rs
+@@ -121,8 +121,13 @@ pub(crate) async fn dial(candidate: &Front, roots: &Arc<RootCertStore>, hook: &O
+ 	let leaf = CertificateDer::from(leaf);
+ 	let others = chain.iter().filter_map(|cert| cert.to_der().ok()).filter(|der| der.as_slice() != leaf.as_ref()).map(CertificateDer::from).collect::<Vec<_>>();
+ 	// The library's `dangerous` door is used once, and by `Alone`. With pins on a certificate from an authority the verifier's answer is held against the pins as well. On a candidate the signed profile marks self-signed the pins stand in place of the chain, and only there: what the server sends never makes a candidate one of these.
++	let cert_now = {
++		let local = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
++		let off = std::env::var("VEILWAY_CLOCK_OFFSET_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
++		UnixTime::since_unix_epoch(std::time::Duration::from_secs(local.saturating_add_signed(off)))
++	};
+ 	let verdict = match &verifier {
+-		Some(verifier) => verifier.verify_server_cert(&leaf, &others, &name, &[], UnixTime::now()).and_then(|_| if pinned {pinned_key(&leaf, &candidate.pins).map(|_| ())} else {Ok(())}),
++		Some(verifier) => verifier.verify_server_cert(&leaf, &others, &name, &[], cert_now).and_then(|_| if pinned {pinned_key(&leaf, &candidate.pins).map(|_| ())} else {Ok(())}),
+ 		None => pinned_key(&leaf, &candidate.pins).map(|_| ()),
+ 	};
+ 	match verdict {
+diff --git a/crates/veilway-wg/src/ws.rs b/crates/veilway-wg/src/ws.rs
+index 861e1e4..c8e8c16 100644
+--- a/crates/veilway-wg/src/ws.rs
++++ b/crates/veilway-wg/src/ws.rs
+@@ -298,7 +298,18 @@ pub async fn run_client_to(sock:UdpSocket, url:String, trust:Trust, addr:Option<
+ 	// A pin on a plain ws URL would check nothing, so it is refused rather than ignored.
+ 	if matches!(&trust, Trust::Pins(pins) if pins.is_empty() || !url.to_ascii_lowercase().starts_with("wss://")){anyhow::bail!("a pin needs a wss:// URL and at least one pin")}
+ 	let connector=Some(Connector::Rustls(Arc::new(match &trust{
+-		Trust::Roots=>rustls::ClientConfig::builder().with_root_certificates(rustls::RootCertStore{roots:webpki_roots::TLS_SERVER_ROOTS.to_vec()}).with_no_client_auth(),
++		Trust::Roots=>{
++			#[derive(Debug)]
++			struct EnvClockTimeProvider;
++			impl rustls::time_provider::TimeProvider for EnvClockTimeProvider {
++				fn current_time(&self) -> Option<rustls::pki_types::UnixTime> {
++					let local = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
++					let off = std::env::var("VEILWAY_CLOCK_OFFSET_SECS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
++					Some(rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(local.saturating_add_signed(off))))
++				}
++			}
++			rustls::ClientConfig::builder_with_details(Arc::new(rustls::crypto::ring::default_provider()), Arc::new(EnvClockTimeProvider)).with_safe_default_protocol_versions()?.with_root_certificates(rustls::RootCertStore{roots:webpki_roots::TLS_SERVER_ROOTS.to_vec()}).with_no_client_auth()
++		}
+ 		Trust::Pins(pins)=>{
+ 			let provider=Arc::new(rustls::crypto::ring::default_provider());
+ 			let algorithms=provider.signature_verification_algorithms;
